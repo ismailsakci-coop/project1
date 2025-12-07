@@ -78,8 +78,12 @@ $$M_\text{fused}(f,t) = \max_i \left( \frac{|V_i(f,t)|^2}{|V_i(f,t)|^2 + |A_i(f,
 |------|---------|
 | Create venv + install deps | `python3.10 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt` |
 | Pilot run | `bash run.sh` |
+| Fast preview run (single MDX, no eval) | `bash run_light.sh` |
+| Sub-10 s speech-only run (center mask) | `bash run_fast.sh` |
 | Batch WAVs | `python -m scripts.batch_process --config config/best_pipeline.yaml --in-dir data/batch/outputs --pattern '**/*.wav' --out-dir artifacts/cleaned` |
 | Evaluate a pair | `python evaluate.py --config config/best_pipeline.yaml --out-dir artifacts/eval` |
+
+> `config/light_pipeline.yaml` backs `run_light.sh`. It keeps only a single MDX-Extra-Q pass plus gain staging, so it is suited for <10 s quick checks but trades off ultimate quality.
 
 ---
 
@@ -103,6 +107,11 @@ $$M_\text{fused}(f,t) = \max_i \left( \frac{|V_i(f,t)|^2}{|V_i(f,t)|^2 + |A_i(f,
 | seed_42_run2/text_batched_generated | [▶️](https://gabalpha.github.io/read-audio/?p=https://raw.githubusercontent.com/ismailsakci-coop/stemsilver/main/raw/outputs/seed_42_run2/text_batched_generated.wav) | [▶️](https://gabalpha.github.io/read-audio/?p=https://raw.githubusercontent.com/ismailsakci-coop/stemsilver/main/proceed/seed_42_run2/text_batched_generated__speech_only.wav) |
 
 ---
+
+#### ⚡ Fast Center Mask Path
+- `config/fast_center_pipeline.yaml` keeps everything in numpy/STFT land and replaces Demucs/MDX with a mid-side ratio mask plus Wiener post-filtering, so a 60 s clip renders in ≈9 s on CPU.
+- `bash run_fast.sh` wires that config; tweak `separation.center_mask.*` to trade aggressiveness (`power`, `side_suppression_db`) against speech timbre.
+- Enhancement and evaluation are bypassed for speed, but LUFS staging and EQ remain identical to the heavier pipelines so quality stays predictable when you swap configs later.
 
 #### 📦 Pipeline
 | Stage | Components | Outcome |
@@ -131,6 +140,46 @@ flowchart LR
   class D,PP post;
   class EVAL eval;
 ```
+
+#### 📊 Telemetry Snapshot
+
+**Input ↦ Output audio**
+
+| Item | Path | Details (metrics source) |
+|------|------|--------------------------|
+| Input mix | `data/text_batched_generated.wav` | 79.33 s @ 24 kHz, −26.0 LUFS, Whisper detects EN with 0.9997 prob (`artifacts/eval/metrics.json`) |
+| Speech-only render | `artifacts/text_batched_generated__speech_only.wav` | 79.33 s @ 44.1 kHz, −16.3 LUFS, LUFS staged at −23 → −16 (`artifacts/text_batched_generated__metadata.json`) |
+| AB snippets | `artifacts/ab/text_batched_generated__segment{1..3}_{orig,clean}.wav` | Vocal-heavy 10 s slices for instant A/B sign-off |
+
+**What the pipeline does (concrete run)**
+
+1. Pre-shapes the mixture at −23 LUFS (`audio_utils.loudness_normalize`) and caches `artifacts/intermediates/*__pre_loudnorm.wav`.
+2. Runs `htdemucs_ft` + `mdx_extra_q` (`separation_two_stems=vocals`) on CUDA, max-fuses their ratio masks, and saves cached stems (`artifacts/separated/*`).
+3. Applies DNS64 denoiser at 35 % wet + β=1.5 Wiener mask derived from the accompaniment, then EQs (70 Hz HPF, 12 kHz shelf) and loudness normalizes to −16 LUFS / −1 dBTP.
+4. Generates AB snippets plus full-mix evals (Whisper WER 5.9 %, STOI 0.996, SI-SDR 9.36 dB) recorded in `artifacts/eval/metrics.{json,csv}`.
+
+**Hardware + framework snapshot** (`env.txt`, `lscpu`, `nvidia-smi`)
+
+| Resource | Detail |
+|----------|--------|
+| CPU | AMD EPYC 7R13 (4 vCPU, 2 cores × 2 threads, hypervisor KVM) |
+| GPU | NVIDIA GeForce RTX 4050 Laptop GPU · 6 GB VRAM · driver 560.94 · CUDA 12.6 |
+| Framework | Python 3.10.12 · `torch 2.5.1+cu121` (`cuda_available=True`) |
+
+**Device utilization (metadata log)**
+
+| Stage | Used VRAM | Free VRAM | Notes |
+|-------|-----------|-----------|-------|
+| after_preprocess | 5.6 GB | 16.9 GB | `artifacts/text_batched_generated__metadata.json`, GPU mem_get_info snapshot |
+| after_separation | 5.6 GB | 16.9 GB | Separation ran entirely on CUDA (`device=auto→cuda`) |
+| after_enhancement | 5.6 GB | 16.9 GB | DNS64 denoiser stayed within same footprint |
+| after_postprocess | 5.6 GB | 16.9 GB | LUFS, EQ, snippet generation performed on GPU-enabled session |
+
+**Timing notes**
+
+- Audio program length is 79.33 s; Whisper VAD trims to 76.82 s after silences, so AB snippets cover every voiced chunk.
+- The heavy Colab run (`run.sh` with 100 shifts) clocks ≈45 min on an A100 (see *Colab Heavy Run* table); local dual-model runs mirror that order of magnitude on 24 GB-class GPUs.
+- `config/fast_center_pipeline.yaml` keeps everything on CPU/STFT and renders a 60 s clip in ≈9 s (use `bash run_fast.sh` when GPU access is limited).
 
 **Pilot metrics (`text_batched_generated.wav`):**
 - Masked music-to-speech: −32.7 dB

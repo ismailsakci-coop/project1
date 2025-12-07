@@ -1,0 +1,108 @@
+═══════════════════════════════════════════════════════════════════════
+                    STEMSILVER DOSYALARI İNDİRME
+═══════════════════════════════════════════════════════════════════════
+
+📁 DOSYA LOKASYONLARI (EC2 Server):
+──────────────────────────────────────────────────────────────────────
+
+🔹 SEÇENEK 1: Sadece Dokümanlar + Kod (Önerilir)
+   📦 Boyut: 2.5 MB
+   📍 Dosya: /home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz
+   
+   ✅ İçerir:
+      - 8 teknik dokümant (.md, .txt, .tex)
+      - Python kodları (pipeline.py, evaluate.py, scripts/)
+      - Konfigürasyon dosyaları (config/ YAML)
+      - Requirements.txt
+   
+   ❌ İÇERMEZ:
+      - Audio dosyaları (artifacts/)
+      - İşlem sonuçları (raw/, proceed/)
+      - Cache dosyaları (__pycache__)
+
+──────────────────────────────────────────────────────────────────────
+
+🔹 SEÇENEK 2: Tüm Proje (Çok Büyük)
+   📦 Boyut: 7.4 GB
+   📍 Dosya: /home/ec2-user/.codex/stemsilver_backup.tar.gz
+   
+   ✅ İçerir: HER ŞEY (audio, artifacts, cache, vb.)
+   ⚠️ Dikkat: Çok yavaş indirebilir
+
+──────────────────────────────────────────────────────────────────────
+
+📥 İNDİRME YÖNTEMLERİ:
+──────────────────────────────────────────────────────────────────────
+
+1️⃣ SCP KOMUTUYla (Linux/Mac):
+   ──────────────────────────────
+   scp -i "your-key.pem" \
+       ec2-user@your-ec2-ip:/home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz \
+       ./
+   
+   📝 Not: 
+      - "your-key.pem" yerine EC2 anahtarınızı yazın
+      - "your-ec2-ip" yerine EC2 IP adresini yazın
+
+2️⃣ WinSCP (Windows GUI):
+   ──────────────────────
+   - Cihaz: your-ec2-ip
+   - Bağlantı tipi: SFTP
+   - Kullanıcı: ec2-user
+   - Anahtar dosyası: your-key.pem
+   
+   Dosya: /home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz
+   Hedef: C:\ (veya istediğiniz klasör)
+
+3️⃣ PuTTY SCP (Windows):
+   ───────────────────
+   pscp -i "your-key.ppk" \
+        ec2-user@your-ec2-ip:/home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz ^
+        C:\
+
+4️⃣ AWS S3 Aracılığı (Clouddan):
+   ────────────────────────────
+   aws s3 cp /home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz \
+             s3://your-bucket/stemsilver/
+   
+   # Ardından S3'ten indir:
+   aws s3 cp s3://your-bucket/stemsilver/stemsilver_essential.tar.gz ./
+
+──────────────────────────────────────────────────────────────────────
+
+📂 ÇIKARMA (İndir Sonrasında):
+──────────────────────────────────────────────────────────────────────
+
+Linux/Mac:
+  tar -xzf stemsilver_essential.tar.gz
+  cd stemsilver/
+
+Windows (7-Zip, WinRAR, vs.):
+  - Dosyaya sağ tıkla → "Extract Here" veya "Extract"
+
+──────────────────────────────────────────────────────────────────────
+
+✅ BAŞARILI İNDİRME KONTROL:
+──────────────────────────────────────────────────────────────────────
+
+Dosyaların var olup olmadığını kontrol et:
+
+  ✓ STEMSILVER_COMPLETE_TECHNICAL_REPORT.md (23 KB)
+  ✓ STEMSILVER_TECHNICAL_REPORT.tex (35 KB)
+  ✓ pipeline.py
+  ✓ requirements.txt
+  ✓ config/best_pipeline.yaml
+
+Tüm dosyalar varsa → İndirme başarılı! ✅
+
+──────────────────────────────────────────────────────────────────────
+
+❓ SORULAR?
+──────────────────────────────────────────────────────────────────────
+
+Hata alırsan:
+1. SSH anahtarının doğru olduğunu kontrol et
+2. EC2 instance'in açık olduğunu kontrol et
+3. Security Group'ta SSH (port 22) açık olduğunu kontrol et
+
+═══════════════════════════════════════════════════════════════════════

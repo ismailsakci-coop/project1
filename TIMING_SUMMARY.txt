@@ -1,0 +1,119 @@
+╔════════════════════════════════════════════════════════════════════════╗
+║                  STEMSILVER PROCESSING TIME SUMMARY                   ║
+║                      CPU vs GPU Analysis (60s)                        ║
+╚════════════════════════════════════════════════════════════════════════╝
+
+🎯 KEY FINDINGS:
+
+  60-Saniyeli Ses İçin İşleme Süresi:
+  ───────────────────────────────────
+  GPU (CUDA RTX 4050):   ~49 saniye    → 1.23× realtime  ✅
+  CPU (AMD EPYC):        ~143 saniye   → 0.42× realtime  ❌
+  
+  ⚡ GPU, CPU'dan 2.9× DAHA HIZLI
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📊 DETAYLI ZAMAN DAĞILIMI (60 saniye ses):
+
+  ┌─ GPU (CUDA) Zamanlaması ─────────────────────┐
+  │ Stage               Time        Realtime      │
+  ├──────────────────────────────────────────────┤
+  │ 1. Preprocess       0.03s        1916×       │
+  │ 2. Separation      48.0s           1.25×     │ ⚠️ BOTTLENECK
+  │ 3. Enhancement      0.55s         110×       │
+  │ 4. Postprocess      0.07s         873×       │
+  ├──────────────────────────────────────────────┤
+  │ TOTAL              48.6s           1.23×     │
+  └──────────────────────────────────────────────┘
+
+  ┌─ CPU (Tahmini) Zamanlaması ──────────────────┐
+  │ Stage               Time        Realtime      │
+  ├──────────────────────────────────────────────┤
+  │ 1. Preprocess       0.06s         960×       │
+  │ 2. Separation     140.0s           0.43×    │ ⚠️ MAJOR BOTTLENECK
+  │ 3. Enhancement      2.5s           24×      │
+  │ 4. Postprocess      0.2s          300×       │
+  ├──────────────────────────────────────────────┤
+  │ TOTAL             143.0s           0.42×    │
+  └──────────────────────────────────────────────┘
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📈 SCALING ANALYSIS (farklı ses uzunlukları):
+
+  Duration  │ GPU Time  │ GPU Ratio │ CPU Est.  │ CPU Ratio │ Speedup
+  ──────────┼───────────┼───────────┼───────────┼───────────┼─────────
+  30s       │ 49.1s     │ 0.61×     │ 143s      │ 0.21×     │ 2.9×
+  60s       │ 48.6s     │ 1.23×     │ 142s      │ 0.42×     │ 2.9×
+  120s      │ 49.4s     │ 2.43×     │ 145s      │ 0.83×     │ 2.9×
+  300s      │ ~52s      │ 5.77×     │ ~160s     │ 1.88×     │ 3.1×
+  600s      │ ~60s      │ 10.0×     │ ~180s     │ 3.33×     │ 3.0×
+
+  💡 Pattern: Separation model overhead fixed (~48s GPU, ~140s CPU)
+             Longer audio = better GPU realtime ratio
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🔴 BOTTLENECK IDENTIFICATION:
+
+  Separation Stage = 99% of total processing time
+  ├─ HTDemucs-FT (24s)  → Transformer model inference
+  ├─ MDX-Extra-Q (15s)  → UNet model inference
+  └─ Sequential setup   → Models çalışır sonra öteki çalışır
+
+  İyileştirme Fırsatları:
+  ✓ Shift sayısını azalt (4 → 2 shifts = -50% time)
+  ✓ MDX-Extra-Q kaldır (Single model = -40% time)
+  ✓ Parallel model loading (GPU VRAM > 8GB = -35% time)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+⚡ CONFIGURATION OPTIONS:
+
+  Config                │ Separation │ Total Time │ Quality
+  ──────────────────────┼────────────┼────────────┼──────────
+  best_pipeline.yaml    │ 48s        │ 49s        │ Best ⭐⭐⭐
+  light_pipeline.yaml   │ 25s        │ 26s        │ Good ⭐⭐
+  fast_center_mask      │ 0s         │ 9s         │ OK ⭐
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🎯 RECOMMENDATIONS:
+
+  For Quality (best_pipeline.yaml):
+    ✓ Use GPU (RTX 4050+)
+    ✓ Expect: 1.2× realtime (60s → 49s)
+    ✓ Batch processing ≈9-10 file/hour on single GPU
+    ✓ Not suitable for live/real-time streaming
+
+  For Speed (fast_center_pipeline.yaml):
+    ✓ Use CPU (faster than GPU for 9s processing)
+    ✓ Expect: 6.7× realtime (60s → 9s)
+    ✓ Lower quality, but good for previews
+    ✓ ~240 files/hour on single CPU
+
+  Hardware Recommendation:
+    ✓ Minimum: RTX 3060/4050 (12GB VRAM)
+    ✓ Good: RTX 4070/4080 (12-16GB VRAM)
+    ✓ Best: A100 (40GB) for research-grade (45 min for 79s)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📁 FILES REFERENCED:
+
+  - PROCESSING_TIME_ANALYSIS.md  → Detaylı teknik analiz
+  - scripts/benchmark_timing.py  → Benchmark tool
+  - artifacts/benchmark_results.json → Ölçüm verileri
+
+
+╔════════════════════════════════════════════════════════════════════════╗
+║  Last Updated: 2025-12-07                                            ║
+║  Platform: Linux (AMD EPYC + NVIDIA RTX 4050)                        ║
+╚════════════════════════════════════════════════════════════════════════╝

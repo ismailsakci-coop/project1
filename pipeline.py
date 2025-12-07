@@ -5,6 +5,7 @@ import csv
 import json
 import logging
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ import numpy as np
 import torch
 import yaml
 import pyloudnorm as pyln
+from scipy.ndimage import uniform_filter
 
 from scripts import enhance as enhancer
 from scripts import audio_utils
@@ -24,6 +26,24 @@ def _resolve_device(configured: str | None = None) -> str:
     if configured and configured != "auto":
         return configured
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _gpu_vram_snapshot() -> Dict[str, float] | None:
+    """Return current GPU VRAM usage stats in MB, if CUDA is available."""
+    if not torch.cuda.is_available():
+        return None
+    try:
+        torch.cuda.synchronize()
+        free, total = torch.cuda.mem_get_info()
+    except RuntimeError:
+        return None
+    mb = 1024.0 * 1024.0
+    used = total - free
+    return {
+        "free_mb": round(free / mb, 2),
+        "used_mb": round(used / mb, 2),
+        "total_mb": round(total / mb, 2),
+    }
 
 
 def _beta_wiener_mask(
@@ -147,9 +167,13 @@ class MusicRemovalPipeline:
         ab_info = self._make_ab_snippets()
 
         self.metadata.update(prep_info)
+        self._record_vram("after_preprocess")
         self.metadata.update(sep_info)
+        self._record_vram("after_separation")
         self.metadata.update(enh_info)
+        self._record_vram("after_enhancement")
         self.metadata.update(final_info)
+        self._record_vram("after_postprocess")
         self.metadata.update(ab_info)
         self._write_metadata()
         self._append_experiment_row()
@@ -177,8 +201,33 @@ class MusicRemovalPipeline:
             "pre_true_peak_db": true_peak,
         }
 
+    def _record_vram(self, stage: str) -> None:
+        stats = _gpu_vram_snapshot()
+        if not stats:
+            return
+        entry = {"stage": stage, **stats}
+        logging.info(
+            "GPU VRAM @ %s — used %.2f MB / %.2f MB",
+            stage,
+            stats["used_mb"],
+            stats["total_mb"],
+        )
+        log = getattr(self, "_vram_log", [])
+        log.append(entry)
+        self._vram_log = log
+        self.metadata["gpu_vram_log"] = log
+
     def _run_separation(self) -> Dict[str, Any]:
         cfg = self.config.get("separation", {})
+        engine = cfg.get("engine", "demucs").lower()
+        self.metadata["separation_engine"] = engine
+        if engine == "demucs":
+            return self._run_demucs_engine(cfg)
+        if engine in {"center_mask", "fast_center"}:
+            return self._run_center_mask_engine(cfg)
+        raise ValueError(f"Unsupported separation engine: {engine}")
+
+    def _run_demucs_engine(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         base_defaults = {k: v for k, v in cfg.items() if k != "models"}
         models_cfg = cfg.get("models") or [base_defaults]
         stem_infos = []
@@ -204,10 +253,88 @@ class MusicRemovalPipeline:
         audio_utils.save_audio(combined_residual_path, blended_residual, sr)
         self.metadata["separation_models"] = model_metadata
         return {
+            "separation_engine": "demucs",
             "separation_model": ",".join(m["model"] for m in model_metadata),
             "separation_two_stems": "vocals",
             "separation_vocals": str(self.stage_a_path),
             "separation_residual": str(combined_residual_path),
+        }
+
+    def _run_center_mask_engine(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        mask_cfg = cfg.get("center_mask", {})
+        mixture, sr = audio_utils.load_audio(self.pre_path)
+        channels, total_samples = mixture.shape
+        if channels >= 2:
+            stereo_for_mask = mixture[:2]
+        else:
+            stereo_for_mask = np.vstack([mixture, mixture])
+        n_fft = int(mask_cfg.get("fft_size", 2048))
+        hop = int(mask_cfg.get("hop_length", max(1, n_fft // 4)))
+        power = float(mask_cfg.get("power", 2.0))
+        min_mask = float(mask_cfg.get("min_mask", 0.02))
+        max_mask = float(mask_cfg.get("max_mask", 0.995))
+        freq_smooth = max(1, int(mask_cfg.get("freq_smoothing_bins", 3)))
+        time_smooth = max(1, int(mask_cfg.get("time_smoothing_frames", 3)))
+        taper_frames = int(mask_cfg.get("taper_frames", 0))
+        side_supp_db = float(mask_cfg.get("side_suppression_db", 0.0))
+
+        left, right = stereo_for_mask[0], stereo_for_mask[1]
+        mid = 0.5 * (left + right)
+        side = 0.5 * (left - right)
+        mid_spec = librosa.stft(mid, n_fft=n_fft, hop_length=hop)
+        side_spec = librosa.stft(side, n_fft=n_fft, hop_length=hop)
+        mag_mid = np.abs(mid_spec)
+        mag_side = np.abs(side_spec)
+        denom = (mag_mid ** power) + (mag_side ** power) + 1e-12
+        mask = (mag_mid ** power) / denom
+        if freq_smooth > 1 or time_smooth > 1:
+            mask = uniform_filter(mask, size=(freq_smooth, time_smooth))
+        if taper_frames > 0 and 2 * taper_frames < mask.shape[1]:
+            ramp = np.linspace(0.0, 1.0, taper_frames, dtype=mask.dtype)
+            mask[:, :taper_frames] *= ramp
+            mask[:, -taper_frames:] *= ramp[::-1]
+        mask = np.clip(mask, min_mask, max_mask)
+
+        vocals = []
+        for ch in range(channels):
+            spec = librosa.stft(mixture[ch], n_fft=n_fft, hop_length=hop)
+            vocal_spec = mask * spec
+            vocals.append(
+                librosa.istft(vocal_spec, hop_length=hop, length=total_samples)
+            )
+        vocals_arr = np.stack(vocals, axis=0).astype(np.float32)
+        if side_supp_db > 0 and channels >= 2:
+            side_gain = 10 ** (-abs(side_supp_db) / 20.0)
+            side_stereo = np.stack([side, -side], axis=0)[: channels]
+            vocals_arr[: side_stereo.shape[0]] -= side_gain * side_stereo
+        original_mix = mixture[:channels, :total_samples]
+        residual_arr = (original_mix - vocals_arr).astype(np.float32)
+        vocals_arr = np.clip(vocals_arr, -1.0, 1.0)
+        residual_arr = np.clip(residual_arr, -1.0, 1.0)
+
+        audio_utils.save_audio(self.stage_a_path, vocals_arr, sr)
+        combined_residual_path = (
+            self.paths["intermediates_dir"] / f"{self.base_name}__combined_no_vocals.wav"
+        )
+        audio_utils.save_audio(combined_residual_path, residual_arr, sr)
+        meta_models = [
+            {
+                "model": "center_mask",
+                "vocals_path": str(self.stage_a_path),
+                "residual_path": str(combined_residual_path),
+            }
+        ]
+        self.metadata["separation_models"] = meta_models
+        return {
+            "separation_engine": "center_mask",
+            "separation_model": "center_mask",
+            "separation_two_stems": "vocals",
+            "separation_vocals": str(self.stage_a_path),
+            "separation_residual": str(combined_residual_path),
+            "center_mask_fft": n_fft,
+            "center_mask_hop": hop,
+            "center_mask_power": power,
+            "center_mask_side_supp_db": side_supp_db,
         }
 
     def _run_single_model(self, model_cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -328,16 +455,23 @@ class MusicRemovalPipeline:
         dry_wet = float(cfg.get("dry_wet", 0.2))
         residual = float(cfg.get("residual_blend", 0.05))
         checkpoint = cfg.get("checkpoint", "dns64")
-        logging.info("Enhancing vocals with %s (%s).", method, checkpoint)
-        enhancer.enhance(
-            input_path=self.stage_a_path,
-            output_path=self.stage_b_path,
-            method=method,
-            checkpoint=checkpoint,
-            dry_wet=dry_wet,
-            residual_blend=residual,
-            device=self.device,
-        )
+        bypass_methods = {"none", "passthrough"}
+        if method in bypass_methods:
+            logging.info(
+                "Enhancement bypassed (method=%s); copying stage output.", method
+            )
+            shutil.copyfile(self.stage_a_path, self.stage_b_path)
+        else:
+            logging.info("Enhancing vocals with %s (%s).", method, checkpoint)
+            enhancer.enhance(
+                input_path=self.stage_a_path,
+                output_path=self.stage_b_path,
+                method=method,
+                checkpoint=checkpoint,
+                dry_wet=dry_wet,
+                residual_blend=residual,
+                device=self.device,
+            )
         beta_cfg = cfg.get("beta_wiener", {})
         enhanced_audio, sr = audio_utils.load_audio(self.stage_b_path)
         residual_path = Path(sep_info["separation_residual"])
@@ -357,11 +491,13 @@ class MusicRemovalPipeline:
         else:
             self.current_audio = enhanced_audio
         self.current_sr = sr
-        return {
+        meta = {
             "enhancer": method,
-            "enhancer_checkpoint": checkpoint,
             "enhancer_dry_wet": dry_wet,
         }
+        if method not in bypass_methods:
+            meta["enhancer_checkpoint"] = checkpoint
+        return meta
 
     def _postprocess(self) -> Dict[str, Any]:
         cfg = self.config.get("postprocess", {})
@@ -396,6 +532,9 @@ class MusicRemovalPipeline:
 
     def _make_ab_snippets(self) -> Dict[str, Any]:
         cfg = self.config.get("ab_tests", {})
+        if not cfg.get("enabled", True):
+            logging.info("AB snippet export disabled.")
+            return {"ab_snippets": []}
         seconds = int(cfg.get("snippet_seconds", 12))
         count = int(cfg.get("snippet_count", 3))
         gate_db = float(cfg.get("voiced_gate_db", -45))

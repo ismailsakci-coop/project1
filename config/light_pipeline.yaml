@@ -1,0 +1,45 @@
+experiment:
+  name: light_mdx_passthrough
+  description: >
+    Lightweight pipeline tuned for quick previews. Uses a single MDX-Extra-Q
+    pass with minimal overlap and skips neural denoising/post-masking.
+paths:
+  input_wav: data/text_batched_generated.wav
+  workspace: .
+  artifacts_dir: artifacts/light
+  intermediates_dir: artifacts/light/intermediates
+  separated_dir: artifacts/light/separated
+  ab_dir: artifacts/light/ab
+  eval_dir: artifacts/light/eval
+  final_wav: artifacts/light/text_batched_generated__speech_only_fast.wav
+preprocess:
+  loudnorm_target_lufs: -21.0
+  loudnorm_true_peak_db: -1.0
+separation:
+  engine: demucs
+  fusion_fft: 2048
+  fusion_hop: 512
+  reuse_existing: true
+  models:
+    - model_name: mdx
+      two_stems: vocals
+      shifts: 0
+      overlap: 0.05
+      segment: 18
+      jobs: 0
+      device: auto
+enhancement:
+  method: passthrough
+  dry_wet: 0.0
+  residual_blend: 0.0
+  beta_wiener:
+    enabled: false
+postprocess:
+  final_lufs: -18.0
+  final_true_peak_db: -1.0
+  highpass_hz: 60
+  high_shelf_db: 0.0
+ab_tests:
+  enabled: false
+evaluation:
+  enabled: false

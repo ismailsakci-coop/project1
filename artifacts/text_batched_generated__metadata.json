@@ -1,8 +1,9 @@
 {
-  "input_path": "data/batch/outputs/seed_42_run2/text_batched_generated.wav",
+  "input_path": "data/text_batched_generated.wav",
   "base_name": "text_batched_generated",
   "sample_rate": 24000,
   "preprocessed_path": "artifacts/intermediates/text_batched_generated__pre_loudnorm.wav",
+  "separation_engine": "demucs",
   "separation_models": [
     {
       "model": "htdemucs_ft",
@@ -15,18 +16,44 @@
       "residual_path": "artifacts/separated/mdx_extra_q/text_batched_generated__pre_loudnorm/no_vocals.wav"
     }
   ],
-  "final_path": "artifacts/cleaned/text_batched_generated__speech_only.wav",
+  "final_path": "artifacts/text_batched_generated__speech_only.wav",
   "final_sr": 44100,
-  "input_lufs": -26.02517982227329,
+  "input_lufs": -26.007179512972144,
   "pre_loudnorm_target": -23.0,
   "pre_true_peak_db": -1.0,
+  "gpu_vram_log": [
+    {
+      "stage": "after_preprocess",
+      "free_mb": 16927.12,
+      "used_mb": 5636.0,
+      "total_mb": 22563.12
+    },
+    {
+      "stage": "after_separation",
+      "free_mb": 16927.12,
+      "used_mb": 5636.0,
+      "total_mb": 22563.12
+    },
+    {
+      "stage": "after_enhancement",
+      "free_mb": 16927.12,
+      "used_mb": 5636.0,
+      "total_mb": 22563.12
+    },
+    {
+      "stage": "after_postprocess",
+      "free_mb": 16927.12,
+      "used_mb": 5636.0,
+      "total_mb": 22563.12
+    }
+  ],
   "separation_model": "htdemucs_ft,mdx_extra_q",
   "separation_two_stems": "vocals",
   "separation_vocals": "artifacts/intermediates/text_batched_generated__demucs_vocals.wav",
   "separation_residual": "artifacts/intermediates/text_batched_generated__combined_no_vocals.wav",
   "enhancer": "denoiser",
-  "enhancer_checkpoint": "dns64",
   "enhancer_dry_wet": 0.35,
+  "enhancer_checkpoint": "dns64",
   "final_loudness": -16.0,
   "final_true_peak": -1.0,
   "ab_snippets": [

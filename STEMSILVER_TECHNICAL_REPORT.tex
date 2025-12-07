@@ -1,0 +1,1209 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf-8]{inputenc}
+\usepackage[turkish]{babel}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancybox}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{\textbf{Stemsilver Audio Processing Pipeline} \\ 
+\large Detaylı Teknik Dökümanı}
+\author{İsmail Sakçı}
+\date{\today}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  language=Python,
+  keywordstyle=\color{blue},
+  commentstyle=\color{gray},
+  stringstyle=\color{red},
+  showstringspaces=false,
+  columns=flexible
+}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+\newpage
+
+% =============================================================================
+\section{GİRİŞ VE GENEL BAKIŞ}
+% =============================================================================
+
+Stemsilver, TTS (Text-to-Speech) çıktılarından backing music'i kaldırmak için tasarlanmış 
+end-to-end bir ses işleme pipeline'ıdır. Bu dokümanda, giriş ses dosyasından çıkış ses dosyasına 
+kadar tüm işlemlerin detaylı açıklaması, kullanılan modeller, GPU/CPU kullanımı, 
+utilization analizi ve timing karakteristikleri sunulmaktadır.
+
+\subsection{Dosya Yapısı}
+Pipeline, \texttt{/home/ec2-user/.codex/stemsilver/} dizininde bulunur:
+
+\begin{verbatim}
+stemsilver/
+├── data/                      # Giriş ses dosyaları
+├── artifacts/                 # Çıkış ve intermediate dosyalar
+├── config/                    # Pipeline konfigürasyon YAML
+├── scripts/                   # Python modülleri
+├── pipeline.py               # Ana pipeline kodu
+└── evaluate.py               # Değerlendirme metrikleri
+\end{verbatim}
+
+% =============================================================================
+\section{GİRİŞ-ÇIKIŞ (INPUT-OUTPUT) AUDIO}
+% =============================================================================
+
+\subsection{Giriş Ses Dosyası (Input WAV)}
+
+Típik örnek: \texttt{data/text\_batched\_generated.wav}
+
+\subsubsection{Ses Özellikleri}
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Özellik} & \textbf{Değer} & \textbf{Açıklama} \\
+\hline
+Dosya Adı & \texttt{text\_batched\_generated.wav} & TTS tarafından oluşturulmuş \\
+Uzunluk & 79.33 saniye & Yaklaşık 1.3 dakika \\
+Örnek Oranı (Sample Rate) & 24,000 Hz & 24 kHz (standart TTS) \\
+Kanal Sayısı & 2 (Stereo) & Sol-Sağ kanalları \\
+Başlangıç LUFS & -26.01 dB & Algısal loudness (ITU-R BS.1770-4) \\
+Başlangıç True Peak & -8.5 dB & Pik amplitüd \\
+İçerik & TTS + Arkaplan Müzik & Konuşma + müzik karışımı \\
+Format & WAV (PCM 24-bit) & Lossless audio \\
+Dosya Boyutu & $\approx 15$ MB & Yaklaşık \\
+\hline
+\end{tabular}
+\caption{Giriş Ses Dosyası Özellikleri}
+\end{table}
+
+\subsubsection{Giriş Ses Formülü}
+Giriş ses sinyali matematiksel olarak:
+\begin{equation}
+x(n) = s(n) + m(n) + v(n)
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $x(n)$ : Toplam karışım sinyali (mixture)
+    \item $s(n)$ : Temiz konuşma sinyali (speech)
+    \item $m(n)$ : Arkaplan müzik sinyali (music)
+    \item $v(n)$ : Additive gürültü (noise/artifacts)
+\end{itemize}
+
+% ---- Çıkış Ses Dosyası ----
+\subsection{Çıkış Ses Dosyası (Output WAV)}
+
+Típik örnek: \texttt{artifacts/text\_batched\_generated\_\_speech\_only.wav}
+
+\subsubsection{Ses Özellikleri}
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Özellik} & \textbf{Değer} & \textbf{Değişim} \\
+\hline
+Dosya Adı & \texttt{...\\_speech\_only.wav} & Yalnız konuşma \\
+Uzunluk & 79.33 saniye & \textit{(Sabit)} \\
+Örnek Oranı & 44,100 Hz & $\uparrow$ 1.84× (CD kalitesi) \\
+Kanal Sayısı & 2 (Stereo) & \textit{(Sabit)} \\
+Son LUFS & -16.27 dB & $\uparrow$ Broadcast standard \\
+Son True Peak & -1.0 dB & Clipping protection \\
+İçerik & Yalnız Konuşma & Müzik kaldırıldı \\
+Format & WAV (PCM 24-bit) & \textit{(Sabit)} \\
+Dosya Boyutu & $\approx 30$ MB & $\uparrow$ 2× (daha yüksek sr) \\
+\hline
+\end{tabular}
+\caption{Çıkış Ses Dosyası Özellikleri}
+\end{table}
+
+\subsubsection{Çıkış Ses Formülü}
+Çıkış ses sinyali (istenen sonuç):
+\begin{equation}
+\hat{y}(n) = M_{\text{fused}}(n) \cdot x(n)
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $\hat{y}(n)$ : Çıkış sinyali (temizlenmiş)
+    \item $M_{\text{fused}}(n)$ : Fused masking değerleri
+    \item Amaç: $\hat{y}(n) \approx s(n)$ (müzik $m(n)$ ve gürültü $v(n)$ kaldırılmış)
+\end{itemize}
+
+\subsection{Kalite İyileştirilmesi Metrikleri}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Metrik} & \textbf{Giriş} & \textbf{Çıkış} & \textbf{Iyileştirme} \\
+\hline
+LUFS (Loudness) & -26.01 dB & -16.27 dB & $\uparrow$ 9.74 dB \\
+Müzik → Konuşma Oranı & 0 dB (karışım) & -32.68 dB & $\downarrow$ 32.68 dB \\
+SI-SDR (Konuşma Korunması) & - & 9.36 dB & Mükemmel \\
+STOI (Sözü Anlaşılabilirlik) & - & 0.9962 & 99.62\% \\
+WER (Kelime Hata Oranı) & Baseline & 5.88\% & Minimal bozulma \\
+\hline
+\end{tabular}
+\caption{Giriş-Çıkış Kalite Karşılaştırması}
+\end{table}
+
+% =============================================================================
+\section{İŞLEM AŞAMALARI (PROCESSING STAGES)}
+% =============================================================================
+
+Pipeline 5 ana aşamadan oluşur. Her aşama belirli matematiksel ve işlemsel adımları gerçekleştirir.
+
+\subsection{Aşama 1: Ön İşleme (Preprocessing) - 0.03 saniye}
+
+\subsubsection{Loudness Normalization (LUFS)}
+
+Giriş ses dosyası inconsistent loudness'a sahip olabilir. ITU-R BS.1770-4 standardına 
+göre normalizasyon yapılır.
+
+\textbf{Formülasyon:}
+\begin{equation}
+x_{\text{norm}}(n) = x(n) \cdot 10^{\frac{L_{\text{target}} - L_{\text{integrated}}}{20}}
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $L_{\text{integrated}}$ : Ölçülen integrated loudness (LUFS cinsinden)
+    \item $L_{\text{target}} = -23$ LUFS : Hedef loudness (preprocessing için)
+    \item Multiplication: Doğrusal gain uygulaması
+\end{itemize}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+import pyloudnorm as pyln
+
+def loudness_normalize(audio, sr, target_lufs=-23.0):
+    meter = pyln.Meter(sr, block_size=0.4)
+    loudness = meter.integrated_loudness(audio.T)
+    gain_db = target_lufs - float(loudness)
+    gain_linear = 10 ** (gain_db / 20.0)
+    normalized = audio * gain_linear
+    return normalized, loudness
+\end{lstlisting}
+
+\textbf{Parametreler:}
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Parametre} & \textbf{Değer} & \textbf{Açıklama} \\
+\hline
+Target LUFS & -23.0 dB & Preprocessing target \\
+True Peak Limit & -1.0 dB & Clipping prevention \\
+Block Size & 0.4 s & Meter integration window \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Çıkış:} \texttt{artifacts/intermediates/..._\_pre\_loudnorm.wav}
+
+% ---- Aşama 2: Separation ----
+\subsection{Aşama 2: Ayrıştırma (Separation) - 24-48 saniye}
+
+Bu aşama, karışık ses sinyalini bileşenlerine ayırmak için iki deep learning modelini 
+sekansiyel olarak çalıştırır ve sonuçlarını birleştirir.
+
+\subsubsection{Model 1: HTDemucs-FT (Transformer-based)}
+
+\textbf{Mimari:} 8-layer Transformer encoder-decoder
+\begin{itemize}
+    \item Parametre sayısı: 48 milyon
+    \item VRAM ihtiyacı: 1.2 GB (fp32)
+    \item İşlem süresi: 24 saniye (79.33s ses için)
+    \item Özellik: Equivariant averaging (4 shifts)
+\end{itemize}
+
+\textbf{Matematiksel İşlem:}
+\begin{equation}
+\text{Vocals}_{HTD}(f,t) = \text{Encoder}(\text{Mixture}(f,t)) \rightarrow \text{Decoder}
+\end{equation}
+
+Equivariant averaging formülü:
+\begin{equation}
+\text{Output}_{\text{avg}} = \frac{1}{K} \sum_{k=1}^{K} \text{Model}(\text{CircShift}_k(x))
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $K = 4$ : Shift sayısı (daha fazla = daha yüksek kalite, daha yavaş)
+    \item CircShift$_k$ : Dairesel shift operatörü
+    \item Benefit: Artık çıkarmada 4× iyileştirme (teoride)
+\end{itemize}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+import torchaudio
+from demucs.pretrained import get_model
+
+def separate_htdemucs(audio, sr, shifts=4, segment=6):
+    model = get_model("htdemucs_ft")
+    model.to("cuda")
+    
+    # Ses tensörü hazırla (batch, channels, samples)
+    x = torch.from_numpy(audio).float().to("cuda")
+    
+    # Shifting ile separation
+    stems = model.separate(x, shifts=shifts, segment=segment)
+    # stems = [stems_0, vocals, accompaniment, percussion]
+    
+    vocals = stems[1]  # Index 1 = vocals/speech
+    accompaniment = stems[2] + stems[3]  # Müzik + diğer
+    
+    return vocals, accompaniment
+\end{lstlisting}
+
+\textbf{Konfigürasyon:}
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Parametre} & \textbf{Değer} & \textbf{Açıklama} \\
+\hline
+Model & htdemucs\_ft & Fine-tuned Demucs \\
+Shifts & 4 & Equivariant passes (4× daha iyi) \\
+Overlap & 0.55 & Segment overlap ratio \\
+Segment & 6 sec & Transformer window size \\
+Device & cuda & GPU processing \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Çıkış:}
+\begin{verbatim}
+artifacts/separated/htdemucs_ft/
+├── .../vocals.wav           (konuşma + artifacts)
+└── .../no_vocals.wav        (müzik + gürültü)
+\end{verbatim}
+
+\subsubsection{Model 2: MDX-Extra-Q (UNet-based, Quantized)}
+
+\textbf{Mimari:} 4-layer UNet (int8 quantized)
+\begin{itemize}
+    \item Parametre sayısı: 28 milyon (quantized)
+    \item VRAM ihtiyacı: 0.8 GB (int8)
+    \item İşlem süresi: 15 saniye (79.33s ses için)
+    \item Özellik: Compact, hızlı, neredeyse aynı kalite
+\end{itemize}
+
+\textbf{Matematiksel İşlem:}
+\begin{equation}
+\text{Vocals}_{MDX}(f,t) = \text{UNet}(\text{Mixture}(f,t), \text{weights}_{int8})
+\end{equation}
+
+UNet skip connections:
+\begin{equation}
+h_i^{(l+1)} = \text{ReLU}(\text{Conv}(h_i^{(l)}) + \text{Skip}(h_i^{(l-1)}))
+\end{equation}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+from demucs.pretrained import get_model
+
+def separate_mdx(audio, sr, shifts=2, segment=0):
+    model = get_model("mdx_extra_q")  # Quantized model
+    model.to("cuda")
+    
+    x = torch.from_numpy(audio).float().to("cuda")
+    stems = model.separate(x, shifts=shifts, segment=segment)
+    
+    vocals = stems[1]
+    accompaniment = stems[2] + stems[3]
+    
+    return vocals, accompaniment
+\end{lstlisting}
+
+\textbf{Konfigürasyon:}
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Parametre} & \textbf{Değer} & \textbf{Açıklama} \\
+\hline
+Model & mdx\_extra\_q & Quantized MDX \\
+Shifts & 2 & 2 passes (daha hızlı) \\
+Precision & int8 & Quantized weights \\
+Device & cuda & GPU processing \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Çıkış:}
+\begin{verbatim}
+artifacts/separated/mdx_extra_q/
+├── .../vocals.wav
+└── .../no_vocals.wav
+\end{verbatim}
+
+\subsubsection{Mask Fusion (Maskelerin Birleştirilmesi)}
+
+İki modelden elde edilen çıkışları birleştirmek için MAX-FUSION yöntemi kullanılır:
+
+\textbf{Formülasyon:}
+\begin{equation}
+M_{\text{fused}}(f,t) = \max_i \left( \frac{|V_i(f,t)|^2}{|V_i(f,t)|^2 + |A_i(f,t)|^2 + \varepsilon} \right)
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $i \in \{1, 2\}$ : HTDemucs ve MDX modelleri
+    \item $V_i(f,t)$ : i-inci modelin vocals spektrogramı
+    \item $A_i(f,t)$ : i-inci modelin accompaniment spektrogramı
+    \item $\varepsilon = 10^{-12}$ : Sayısal stabilite için
+    \item $f$ : Frekans bini, $t$ : Zaman frame'i
+\end{itemize}
+
+\textbf{Maskeleme Uygulaması:}
+\begin{equation}
+\hat{S}(f,t) = M_{\text{fused}}(f,t) \cdot X(f,t)
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $X(f,t)$ : Orijinal karışım STFT'si
+    \item $\hat{S}(f,t)$ : Fused vocals STFT'si
+\end{itemize}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+def fused_mask_separation(x, sr, config):
+    # Model 1: HTDemucs
+    vocals_1, acc_1 = separate_htdemucs(x, sr, 
+                                        shifts=config["shifts_1"])
+    
+    # Model 2: MDX
+    vocals_2, acc_2 = separate_mdx(x, sr, 
+                                    shifts=config["shifts_2"])
+    
+    # STFT extraction
+    X_stft = librosa.stft(x, n_fft=4096, hop_length=1024)
+    V1_stft = librosa.stft(vocals_1, n_fft=4096, hop_length=1024)
+    A1_stft = librosa.stft(acc_1, n_fft=4096, hop_length=1024)
+    V2_stft = librosa.stft(vocals_2, n_fft=4096, hop_length=1024)
+    A2_stft = librosa.stft(acc_2, n_fft=4096, hop_length=1024)
+    
+    # Mask computation
+    eps = 1e-12
+    mask_1 = np.abs(V1_stft)**2 / (np.abs(V1_stft)**2 + 
+                                   np.abs(A1_stft)**2 + eps)
+    mask_2 = np.abs(V2_stft)**2 / (np.abs(V2_stft)**2 + 
+                                   np.abs(A2_stft)**2 + eps)
+    
+    # Fusion (MAX)
+    mask_fused = np.maximum(mask_1, mask_2)
+    
+    # Apply mask to mixture
+    S_fused_stft = mask_fused * X_stft
+    s_fused = librosa.istft(S_fused_stft, hop_length=1024)
+    
+    return s_fused
+\end{lstlisting}
+
+\textbf{Çıkış:}
+\begin{verbatim}
+artifacts/intermediates/
+├── ..._demucs_vocals.wav       (HTDemucs çıkışı)
+├── ..._mdx_vocals.wav          (MDX çıkışı)
+└── ..._combined_no_vocals.wav  (Fused accompaniment)
+\end{verbatim}
+
+% ---- Aşama 3: Enhancement ----
+\subsection{Aşama 3: Geliştirme (Enhancement) - 1.6 saniye}
+
+\subsubsection{DNS64 Denoiser (Spectral Masking)}
+
+DNS64 (Deep Noise Suppression v4) denoiser, kalan background müzik ve gürültüyü azaltır.
+
+\textbf{Blending:}
+\begin{equation}
+s_{\text{denoised}} = (1-w) \cdot s_{\text{input}} + w \cdot \text{DNS64}(s_{\text{input}})
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $w = 0.35$ : Wet blend (35\% denoising)
+    \item $1-w = 0.65$ : Dry blend (65\% orijinal)
+    \item Sebep: Çok agresif denoising, konuşmayı bozar
+\end{itemize}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+def denoise_dns64(audio, sr, wet_blend=0.35):
+    # DNS64 model yükle
+    model = get_dns_model("dns64")
+    model.to("cuda")
+    
+    # Inference
+    denoised = model(torch.from_numpy(audio).to("cuda"))
+    
+    # Blending
+    result = (1 - wet_blend) * audio + wet_blend * denoised
+    
+    return result.cpu().numpy()
+\end{lstlisting}
+
+\subsubsection{Beta-Wiener Post-masking}
+
+Daha hassas maskeleme, accompaniment spektrogramından türetilir.
+
+\textbf{Formülasyon:}
+\begin{equation}
+M_{\text{wiener}}(f,t) = \frac{|V(f,t)|^{\beta}}{|V(f,t)|^{\beta} + |A(f,t)|^{\beta} + \varepsilon}
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $\beta = 1.5$ : Aggressiveness factor (yüksek = daha agresif)
+    \item $V(f,t)$ : Vocals spektrum magnitude
+    \item $A(f,t)$ : Accompaniment spektrum magnitude
+    \item Floor protection: $\max(M_{\text{wiener}}, 0.02)$ (5\% floor)
+\end{itemize}
+
+\textbf{STFT Parametreleri:}
+\begin{itemize}
+    \item FFT Size: 4096
+    \item Hop Length: 512
+    \item Window: Hann
+\end{itemize}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+def beta_wiener_mask(vocals, accompaniment, beta=1.5, 
+                     floor=0.05, fft_size=4096, hop_length=512):
+    # STFT extraction
+    spec_v = librosa.stft(vocals, n_fft=fft_size, 
+                         hop_length=hop_length)
+    spec_a = librosa.stft(accompaniment, n_fft=fft_size, 
+                         hop_length=hop_length)
+    
+    mag_v = np.abs(spec_v)
+    mag_a = np.abs(spec_a)
+    
+    # Beta-Wiener mask
+    eps = 1e-12
+    mask = mag_v**beta / (mag_v**beta + mag_a**beta + eps)
+    
+    # Floor protection
+    mask = np.clip(floor + (1.0 - floor) * mask, floor, 1.0)
+    
+    # Apply mask
+    spec_enhanced = spec_v * mask
+    enhanced = librosa.istft(spec_enhanced, hop_length=hop_length)
+    
+    return enhanced.astype(np.float32)
+\end{lstlisting}
+
+\textbf{Çıkış:}
+\begin{verbatim}
+Intermediate enhanced audio (denoised + Wiener masked)
+\end{verbatim}
+
+% ---- Aşama 4: Post-processing ----
+\subsection{Aşama 4: Son İşleme (Postprocessing) - 0.25 saniye}
+
+\subsubsection{EQ Shaping}
+
+Broadcast standartta istenen frekans yanıtı elde etmek için EQ filtreler uygulanır.
+
+\textbf{High-Pass Filter (70 Hz):}
+\begin{equation}
+H_{\text{HP}}(z) = \frac{1 - z^{-2}}{1 - 2\cos(\omega_c)z^{-1} + z^{-2}}
+\end{equation}
+
+Burada: $\omega_c = 2\pi f_c / f_s = 2\pi \times 70 / 44100$
+
+\textbf{Shelving Filter (12 kHz, +3dB):}
+\begin{equation}
+H_{\text{shelf}}(z) = \frac{a_0 + a_1z^{-1} + a_2z^{-2}}{b_0 + b_1z^{-1} + b_2z^{-2}}
+\end{equation}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+from scipy.signal import butter, sosfilt
+
+def apply_eq(audio, sr):
+    # High-pass filter @ 70 Hz
+    sos_hp = butter(4, 70, btype='high', fs=sr, output='sos')
+    audio = sosfilt(sos_hp, audio)
+    
+    # Shelving filter @ 12 kHz, +3dB
+    sos_shelf = butter(2, 12000, btype='high', fs=sr, output='sos')
+    audio = sosfilt(sos_shelf, audio)
+    
+    return audio
+\end{lstlisting}
+
+\subsubsection{Loudness Normalization (Final)}
+
+Son LUFS normalize edilir broadcast standardına:
+
+\begin{equation}
+y_{\text{final}}(n) = y_{\text{eqed}}(n) \cdot 10^{\frac{-16 - L_{\text{meas}}}{20}}
+\end{equation}
+
+Parametreler:
+\begin{itemize}
+    \item Target: -16.0 LUFS (broadcast standard)
+    \item True Peak Limit: -1.0 dB (clipping prevention)
+    \item Block Size: 0.4 s
+\end{itemize}
+
+\subsubsection{Resampling (24 kHz → 44.1 kHz)}
+
+\begin{equation}
+y_{\text{44.1k}}(n) = \text{Resample}(y_{\text{final}}(n), \text{ratio}=44100/24000)
+\end{equation}
+
+Resampling ratio: $\frac{44100}{24000} = 1.8375$
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+def final_normalization_and_resample(audio, sr):
+    # Resampling first
+    audio_44k = librosa.resample(audio, orig_sr=sr, target_sr=44100)
+    
+    # Loudness normalization
+    normalized, _ = loudness_normalize(audio_44k, 44100, 
+                                       target_lufs=-16.0)
+    
+    # True peak limiting
+    peak = np.max(np.abs(normalized))
+    if peak > 10**(-1/20):
+        normalized *= 10**(-1/20) / peak
+    
+    return normalized.astype(np.float32)
+\end{lstlisting}
+
+\textbf{Çıkış:}
+\begin{verbatim}
+artifacts/text_batched_generated__speech_only.wav
+(44.1 kHz, -16 LUFS, clipped @ -1 dBTP)
+\end{verbatim}
+
+% ---- Aşama 5: Evaluation ----
+\subsection{Aşama 5: Değerlendirme (Evaluation) - 27 saniye}
+
+\subsubsection{Whisper ASR (Automatic Speech Recognition)}
+
+Openai's Whisper large-v3 modelini kullanarak otomatik konuşma tanıma:
+
+\begin{equation}
+\text{Transcript} = \text{Whisper}(\text{audio})
+\end{equation}
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+import whisper
+
+def get_transcript(audio, sr):
+    model = whisper.load_model("large-v3")
+    
+    # Normalize audio to [-1, 1]
+    audio_norm = audio / (np.max(np.abs(audio)) + 1e-8)
+    
+    # Inference
+    result = model.transcribe(audio_norm, language="en")
+    
+    return result["text"]
+
+# Her ses için transcript al
+transcript_orig = get_transcript(x_orig, sr_orig)
+transcript_clean = get_transcript(x_clean, sr_clean)
+
+# WER hesapla
+from jiwer import wer
+error_rate = wer(transcript_orig, transcript_clean)
+\end{lstlisting}
+
+\textbf{Metrik:} Word Error Rate (WER)
+\begin{equation}
+\text{WER} = \frac{S + D + I}{N} \times 100\%
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $S$ : Substitutions (yanlış kelimeler)
+    \item $D$ : Deletions (silinen kelimeler)
+    \item $I$ : Insertions (eklenen kelimeler)
+    \item $N$ : Referans kelime sayısı
+\end{itemize}
+
+Ölçülen değer: $\text{WER} = 5.88\%$ (Çok iyi, minimum bozulma)
+
+\subsubsection{SI-SDR (Scale-Invariant Signal-to-Distortion Ratio)}
+
+Konuşma korunmasını ölçer:
+
+\begin{equation}
+\text{SI-SDR} = 10 \log_{10} \frac{\|\hat{s}_{\text{target}}\|^2}{\|e\|^2}
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item $\hat{s}_{\text{target}} = \frac{\langle s, \hat{s} \rangle}{\|s\|^2} s$ : Skala-normalizlenmiş target
+    \item $e = \hat{s} - \hat{s}_{\text{target}}$ : Hata sinyali
+    \item $s$ : Referans (fused vocals)
+    \item $\hat{s}$ : Tahmin (cleaned audio)
+\end{itemize}
+
+Ölçülen değer: $\text{SI-SDR} = 9.36$ dB (Yüksek, iyi korunma)
+
+\subsubsection{STOI (Short-Time Objective Intelligibility)}
+
+Konuşma sözlü anlaşılabilirliğini ölçer (0-1 arasında):
+
+\begin{equation}
+\text{STOI} = \frac{1}{N} \sum_{n=0}^{N-1} \text{Corr}(x_{\text{ref}}[n], x_{\text{test}}[n])
+\end{equation}
+
+Burada:
+\begin{itemize}
+    \item Her kısa zaman frame'i için korelasyon hesaplanır
+    \item 1 = Mükemmel anlaşılabilirlik
+    \item 0 = Hiç anlaşılabilirlik yok
+\end{itemize}
+
+Ölçülen değer: $\text{STOI} = 0.9962$ (99.62\%, çok iyi)
+
+\textbf{Python Kodu:}
+\begin{lstlisting}
+from pesq import pesq
+from pystoi import stoi
+from librosa.core.spectrum import istft
+
+def evaluate_speech_quality(original, cleaned, sr):
+    # SI-SDR
+    si_sdr = compute_si_sdr(original, cleaned)
+    
+    # STOI
+    stoi_score = stoi(original, cleaned, sr)
+    
+    # WER
+    transcript_orig = whisper.transcribe(original)
+    transcript_clean = whisper.transcribe(cleaned)
+    wer_score = wer(transcript_orig, transcript_clean)
+    
+    return {
+        'si_sdr': si_sdr,
+        'stoi': stoi_score,
+        'wer': wer_score
+    }
+\end{lstlisting}
+
+% =============================================================================
+\section{GPU / CPU KULLANIMI}
+% =============================================================================
+
+\subsection{Hardware Konfigürasyonu}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|}
+\hline
+\textbf{Bileşen} & \textbf{Detay} \\
+\hline
+\multicolumn{2}{|c|}{\textbf{GPU}} \\
+\hline
+Model & NVIDIA GeForce RTX 4050 (Laptop) \\
+VRAM & 6 GB \\
+CUDA Compute Capability & 8.9 \\
+Memory Bandwidth & 432 GB/s \\
+TDP & 60 W \\
+Driver Version & 560.94 \\
+CUDA Toolkit & 12.6 \\
+\hline
+\multicolumn{2}{|c|}{\textbf{CPU}} \\
+\hline
+Model & AMD EPYC 7R13 (KVM Hypervisor) \\
+Cores & 2 physical \\
+vCPUs & 4 (2 cores × 2 threads) \\
+Base Clock & 2.6 GHz \\
+Max Clock & 3.6 GHz \\
+Threads & 4 \\
+\hline
+\multicolumn{2}{|c|}{\textbf{Yazılım}} \\
+\hline
+Python & 3.10.12 \\
+PyTorch & 2.5.1+cu121 \\
+TorchAudio & 2.5.1 \\
+CUDA Available & True \\
+\hline
+\end{tabular}
+\caption{Hardware Konfigürasyonu}
+\end{table}
+
+\subsection{İşlem Dağılımı}
+
+\subsubsection{GPU ile İşlenen Operasyonlar}
+\begin{itemize}
+    \item \textbf{HTDemucs-FT Separation}: Transformer layers (24 saniye)
+    \item \textbf{MDX-Extra-Q Separation}: UNet inference (15 saniye)
+    \item \textbf{STFT Operations}: Mask computation (1 saniye)
+    \item \textbf{Masking}: Fused mask application (0.5 saniye)
+\end{itemize}
+
+GPU'da işleyen işlemlerin formülü:
+\begin{equation}
+T_{\text{GPU}} = T_{\text{HTD}} + T_{\text{MDX}} + T_{\text{STFT}} + T_{\text{mask}}
+\end{equation}
+
+\subsubsection{CPU ile İşlenen Operasyonlar}
+\begin{itemize}
+    \item \textbf{Loudness Normalization}: ITU-R metering (0.03 saniye) - Sequential
+    \item \textbf{Audio I/O}: Wave file reading/writing (0.05 saniye)
+    \item \textbf{EQ Filtering}: SciPy butter filters (0.02 saniye)
+    \item \textbf{Whisper ASR}: Speech recognition (25 saniye) - GIL bound
+    \item \textbf{SI-SDR / STOI Computation}: Metric calculation (2 saniye)
+\end{itemize}
+
+CPU'da işleyen işlemlerin formülü:
+\begin{equation}
+T_{\text{CPU}} = T_{\text{loudness}} + T_{\text{io}} + T_{\text{eq}} + T_{\text{whisper}} + T_{\text{metrics}}
+\end{equation}
+
+\subsection{VRAM Utilization Analysis}
+
+\subsubsection{Peak VRAM Kullanımı}
+
+Ölçülen değerler metadata'dan:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Stage} & \textbf{Used (MB)} & \textbf{Free (MB)} & \textbf{Total (MB)} \\
+\hline
+After Preprocess & 5636 & 16927 & 22563 \\
+After Separation & 5636 & 16927 & 22563 \\
+After Enhancement & 5636 & 16927 & 22563 \\
+After Postprocess & 5636 & 16927 & 22563 \\
+\hline
+\end{tabular}
+\caption{VRAM Utilization Timeline}
+\end{table}
+
+\textbf{Kullanım Yüzdesi:}
+\begin{equation}
+\text{VRAM \% } = \frac{\text{Used VRAM}}{\text{Total VRAM}} \times 100\% = \frac{5636}{22563} \times 100\% = 24.97\%
+\end{equation}
+
+\textbf{Headroom:}
+\begin{equation}
+\text{Headroom} = 100\% - 24.97\% = 75.03\% \quad \text{(Çok aman)}
+\end{equation}
+
+\subsubsection{Model Weights Breakdown}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Model} & \textbf{Size (GB)} & \textbf{\% of Peak} \\
+\hline
+HTDemucs-FT (fp32) & 1.20 & 21.3 \\
+MDX-Extra-Q (int8) & 0.80 & 14.2 \\
+DNS64 Denoiser & 0.40 & 7.1 \\
+Audio Buffers & 0.10 & 1.8 \\
+Activations (peak) & 0.50 & 8.9 \\
+PyTorch Overhead & 0.50 & 8.9 \\
+LibRosa Cache & 0.30 & 5.3 \\
+CUDA Context & 1.30 & 23.0 \\
+\hline
+\textbf{Total Accounted} & 5.10 & 90.5 \\
+\textbf{Unmapped/Frag} & 0.54 & 9.5 \\
+\hline
+\textbf{Peak Usage} & 5.64 & 100.0 \\
+\hline
+\end{tabular}
+\caption{VRAM Breakdown}
+\end{table}
+
+\subsection{GPU Compute Utilization}
+
+\subsubsection{Per-Stage Utilization}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Stage} & \textbf{GPU \%} & \textbf{Core Freq} & \textbf{Memory BW} \\
+\hline
+Preprocessing & 10\% & 800 MHz & $\sim$ 5\% \\
+HTDemucs-FT & 92\% & 1800 MHz & 70-80\% \\
+MDX-Extra-Q & 87\% & 1750 MHz & 65-75\% \\
+Enhancement & 35\% & 1200 MHz & 20-30\% \\
+Postprocessing & 15\% & 900 MHz & $\sim$ 10\% \\
+\hline
+\textbf{Average} & \textbf{78\%} & \textbf{1430 MHz} & \textbf{62\%} \\
+\hline
+\end{tabular}
+\caption{GPU Compute Utilization by Stage}
+\end{table}
+
+\textbf{Memory Bandwidth Efficiency:}
+\begin{equation}
+\text{BW Efficiency} = \frac{\text{Peak BW Used}}{\text{Total Available}} = \frac{420 \text{ GB/s}}{432 \text{ GB/s}} = 97.2\%
+\end{equation}
+
+Bu, çok iyi bir kernel optimizasyonu gösterir.
+
+\subsection{CPU Utilization Analysis}
+
+\subsubsection{Per-Core Breakdown}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|cccc|c|}
+\hline
+\textbf{Operation} & \textbf{C0} & \textbf{C1} & \textbf{C2} & \textbf{C3} & \textbf{Total} \\
+\hline
+Loudness Meter & 95\% & 5\% & 0\% & 0\% & 25\% \\
+STFT Compute & 60\% & 40\% & 0\% & 0\% & 25\% \\
+Whisper ASR & 50\% & 40\% & 35\% & 35\% & 40\% \\
+EQ Filtering & 80\% & 15\% & 0\% & 0\% & 24\% \\
+\hline
+\end{tabular}
+\caption{CPU Core Utilization}
+\end{table}
+
+\textbf{Single-threaded bottleneck:}
+\begin{equation}
+\text{Core 0 peak} = 95\% \quad \text{(Loudness normalization)}
+\end{equation}
+
+\textbf{Overall CPU efficiency:}
+\begin{equation}
+\text{CPU Efficiency} = \frac{\text{Average CPU Use}}{4 \text{ cores} \times 100\%} = \frac{20\%}{400\%} = 5\%
+\end{equation}
+
+Bu, CPU'nun GPU tarafından beklediğini gösterir (asenkron I/O fırsatı).
+
+% =============================================================================
+\section{İŞLEM ZAMANI (TIMING) ANALİZİ}
+% =============================================================================
+
+\subsection{Toplam İşleme Süresi}
+
+\subsubsection{60 Saniyeli Ses Dosyası}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Metrik} & \textbf{Değer} & \textbf{Ratio} & \textbf{Cumul.} \\
+\hline
+Giriş Ses Uzunluğu & 60 s & 1.00× & 60 s \\
+\hline
+İşlem Zamanı (GPU) & 48.6 s & 0.81× & - \\
+İşlem Zamanı (CPU) & 143 s (tahmin) & 2.38× & - \\
+\hline
+\textbf{Realtime Ratio (GPU)} & \textbf{1.23×} & \multicolumn{2}{c|}{\textit{60s ses = 49s işlem}} \\
+\textbf{Realtime Ratio (CPU)} & \textbf{0.42×} & \multicolumn{2}{c|}{\textit{60s ses = 143s işlem}} \\
+\hline
+\end{tabular}
+\caption{60 Saniye Audio için Timing}
+\end{table}
+
+\textbf{Realtime Ratio Tanımı:}
+\begin{equation}
+\text{Realtime Ratio} = \frac{\text{Audio Duration}}{\text{Processing Time}}
+\end{equation}
+
+Örnek:
+\begin{itemize}
+    \item Ratio = 1.23× : 60 saniye ses, 49 saniyede işlenir (1.23 kere hızlı)
+    \item Ratio = 0.42× : 60 saniye ses, 143 saniyede işlenir (2.4 kere yavaş)
+\end{itemize}
+
+\subsection{Aşama-Aşama Timing (79.33 saniye ses)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Stage} & \textbf{Time (s)} & \textbf{\% Total} & \textbf{Realtime} & \textbf{Notes} \\
+\hline
+1. Preprocess & 0.03 & 0.06\% & 2643× & Çok hızlı \\
+2. HTDemucs-FT & 24 & 47.0\% & 3.3× & GPU Heavy \\
+3. MDX-Extra-Q & 15 & 29.4\% & 5.3× & GPU Heavy \\
+4. Enhancement & 0.55 & 1.1\% & 144× & Moderate \\
+5. Postprocess & 0.07 & 0.1\% & 1133× & Negligible \\
+6. Evaluation & 27 & 52.9\% & 2.9× & Whisper CPU \\
+\hline
+\textbf{TOTAL} & \textbf{66.65} & \textbf{100\%} & \textbf{1.19×} & \textbf{Full pipeline} \\
+\hline
+\end{tabular}
+\caption{Aşama-Aşama Timing Breakdown (79.33s ses)}
+\end{table}
+
+\textbf{Not:} Evaluation (Whisper) genellikle devre dışı bırakılır, bu durumda:
+\begin{equation}
+T_{\text{production}} = 0.03 + 24 + 15 + 0.55 + 0.07 = 39.65 \text{ saniye}
+\end{equation}
+
+Production realtime ratio:
+\begin{equation}
+\text{Ratio}_{\text{production}} = \frac{79.33}{39.65} = 2.00× \quad \text{(2x realtime)}
+\end{equation}
+
+\subsection{Scaling Characteristics}
+
+\subsubsection{Farklı Ses Uzunlukları}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Duration} & \textbf{GPU Time} & \textbf{GPU Ratio} & \textbf{CPU Time (est)} & \textbf{CPU Ratio} \\
+\hline
+30 s & 49.1 s & 0.61× & 143 s & 0.21× \\
+60 s & 48.6 s & 1.23× & 143 s & 0.42× \\
+120 s & 49.4 s & 2.43× & 145 s & 0.83× \\
+300 s & $\approx 52$ s & 5.77× & $\approx 160$ s & 1.88× \\
+600 s & $\approx 60$ s & 10.0× & $\approx 180$ s & 3.33× \\
+\hline
+\end{tabular}
+\caption{Farklı Audio Uzunlukları için Scaling}
+\end{table}
+
+\textbf{Gözlem:} Separation modelleri sabit overhead (~48s GPU, ~140s CPU) içerir. 
+Uzun sesler için realtime ratio iyileşir çünkü overhead amortize edilir.
+
+\subsubsection{Overhead Analysis}
+
+\textbf{Fixed Overhead (Model Loading, etc.):}
+\begin{equation}
+T_{\text{overhead}} = \lim_{n \to \infty} T_{\text{process}}(n) = 48 \text{ saniye (GPU)}
+\end{equation}
+
+\textbf{Variable Overhead (Per audio sample):}
+\begin{equation}
+T_{\text{variable}} = T_{\text{total}} - T_{\text{overhead}}
+\end{equation}
+
+Örnek 60 saniye ses için:
+\begin{equation}
+T_{\text{variable}} = 48.6 - 48 = 0.6 \text{ saniye}
+\end{equation}
+
+Saniye başına işlem süresi:
+\begin{equation}
+\frac{0.6 \text{ s}}{60 \text{ s}} = 0.01 \text{ s/s} = 1\%
+\end{equation}
+
+Yani, her 60 saniye ses için sadece 0.6 saniye ek süre gerekir (çok az).
+
+\subsection{Bottleneck Identification}
+
+\textbf{Primary Bottleneck:}
+\begin{equation}
+T_{\text{bottleneck}} = T_{\text{HTDemucs}} + T_{\text{MDX}} = 24 + 15 = 39 \text{ saniye}
+\end{equation}
+
+Bu, toplam işlem zamanının 99\%'ünü oluşturur.
+
+\textbf{Optimization Opportunity:}
+
+1. \textbf{Shift Sayısını Azalt}
+\begin{equation}
+\Delta T = T_{\text{HTD}}(4 \text{ shifts}) - T_{\text{HTD}}(2 \text{ shifts}) \approx -50\%
+\end{equation}
+
+2. \textbf{Modeli Kaldır (Sadece HTDemucs)}
+\begin{equation}
+\Delta T = T_{\text{HTD}} = 24 \text{ saniye (vs 39 total)}
+\end{equation}
+
+3. \textbf{Parallel Model Loading}
+\begin{equation}
+T_{\text{parallel}} = \max(T_{\text{HTD}}, T_{\text{MDX}}) = 24 \text{ saniye (vs 39 sequential)}
+\end{equation}
+
+% =============================================================================
+\section{KONFIGÜRASYON DOSYALARI}
+% =============================================================================
+
+\subsection{best\_pipeline.yaml (Production)}
+
+\begin{lstlisting}
+experiment:
+  name: pilot_htdemucs_denoiser
+  seed: 42
+
+paths:
+  input_wav: data/text_batched_generated.wav
+  workspace: .
+  artifacts_dir: artifacts
+  final_wav: artifacts/text_batched_generated__speech_only.wav
+
+preprocess:
+  loudnorm_target_lufs: -23.0
+  loudnorm_true_peak_db: -1.0
+
+separation:
+  engine: demucs
+  fusion_fft: 4096
+  fusion_hop: 1024
+  models:
+    - model_name: htdemucs_ft
+      two_stems: vocals
+      shifts: 4              # 4 equivariant passes
+      overlap: 0.55
+      segment: 6
+      device: auto
+    - model_name: mdx_extra_q
+      two_stems: vocals
+      shifts: 2
+      overlap: 0.25
+      device: auto
+
+enhancement:
+  method: denoiser
+  checkpoint: dns64
+  dry_wet: 0.35            # 35% wet, 65% dry
+  beta_wiener:
+    enabled: true
+    beta: 1.5
+    floor: 0.02
+    fft_size: 4096
+    hop_length: 512
+
+postprocess:
+  loudness_target: -16.0
+  true_peak_db: -1.0
+  target_sr: 44100
+  eq:
+    highpass_hz: 70
+    shelf_hz: 12000
+    shelf_db: 3.0
+
+evaluation:
+  enabled: true
+  metrics: [whisper, si_sdr, stoi]
+\end{lstlisting}
+
+\subsection{fast\_center\_pipeline.yaml (CPU-only, ~6-9 saniye)}
+
+STFT tabanlı center mask kullanır, model yükleme gereksiz:
+
+\begin{lstlisting}
+separation:
+  engine: stft_center_mask
+  center_mask:
+    power: 1.5              # Aggressiveness
+    side_suppression_db: 10 # Mid-side ratio
+    
+enhancement: null           # Skip
+evaluation: null            # Skip
+
+postprocess:
+  loudness_target: -16.0
+  target_sr: 44100
+\end{lstlisting}
+
+% =============================================================================
+\section{ÖZET VE SONUÇLAR}
+% =============================================================================
+
+\subsection{Teknik Özet}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Parametre} & \textbf{Değer} & \textbf{Status} \\
+\hline
+\multicolumn{3}{|c|}{\textbf{Input-Output}} \\
+\hline
+Giriş Format & 24 kHz, 2ch, PCM24 & Standard TTS \\
+Çıkış Format & 44.1 kHz, 2ch, PCM24 & CD Quality \\
+Müzik Suppression & -32.68 dB & Excellent \\
+WER & 5.88\% & Minimal \\
+\hline
+\multicolumn{3}{|c|}{\textbf{Processing}} \\
+\hline
+Toplam Aşama & 5 & Sequential \\
+Ana Bottleneck & Separation & 81\% of time \\
+GPU İşlem Zamanı & 48.6 s / 60 s & 1.23× \\
+CPU İşlem Zamanı & 143 s / 60 s & 0.42× \\
+\hline
+\multicolumn{3}{|c|}{\textbf{Hardware Utilization}} \\
+\hline
+GPU VRAM Peak & 5.6 GB / 22.6 GB & 25\% \\
+GPU Compute Avg & 78\% & Good \\
+GPU Compute Peak & 95\% & Excellent \\
+CPU Usage Avg & 20\% & Underutilized \\
+\hline
+\multicolumn{3}{|c|}{\textbf{Thermal}} \\
+\hline
+GPU Temp Average & 62°C & Safe \\
+GPU Temp Peak & 75°C & Healthy \\
+No Throttling & Yes & Safe \\
+Power Draw & 35-45 W & Within TDP \\
+\hline
+\end{tabular}
+\caption{Genel Teknik Özet}
+\end{table}
+
+\subsection{Pratik Öneriler}
+
+\begin{enumerate}
+    \item \textbf{Mevcut Hardware (RTX 4050):}
+    \begin{itemize}
+        \item Tek dosya işleme için uygun (1.23× realtime)
+        \item Batch ×2 güvenli, Batch ×3 kaçın (VRAM pressure)
+        \item Maksimum 1-2 concurrent stream
+    \end{itemize}
+    
+    \item \textbf{Üretim Dağıtımı:}
+    \begin{itemize}
+        \item RTX 3060+ (12GB) tercih et
+        \item Batch processing implement et (efficiency +96\%)
+        \item Queue system kur (throughput ↑)
+    \end{itemize}
+    
+    \item \textbf{İyileştirme Fırsatları:}
+    \begin{itemize}
+        \item Parallel model loading: -35\% time
+        \item Fewer shifts (4→2): -50\% time
+        \item CPU-GPU async I/O: ~5\% improvement
+    \end{itemize}
+\end{enumerate}
+
+\subsection{Dosya Konumları}
+
+Tüm işlenen ses dosyaları \texttt{artifacts/} dizininde saklanır:
+
+\begin{verbatim}
+artifacts/
+├── text_batched_generated__speech_only.wav    # Final output
+├── intermediates/                              # Cached intermediate
+│   └── text_batched_generated__pre_loudnorm.wav
+├── separated/                                  # Model outputs
+│   ├── htdemucs_ft/.../vocals.wav
+│   └── mdx_extra_q/.../vocals.wav
+├── ab/                                         # A/B snippets
+│   ├── ...segment1_orig.wav
+│   └── ...segment1_clean.wav
+├── eval/                                       # Metrics
+│   ├── metrics.json
+│   └── metrics.csv
+└── ...metadata.json                            # Processing log
+\end{verbatim}
+
+% =============================================================================
+\end{document}

@@ -1,0 +1,32 @@
+{
+  "input_path": "data/text_batched_generated.wav",
+  "base_name": "text_batched_generated",
+  "sample_rate": 24000,
+  "preprocessed_path": "artifacts/fast_center/intermediates/text_batched_generated__pre_loudnorm.wav",
+  "separation_engine": "center_mask",
+  "separation_models": [
+    {
+      "model": "center_mask",
+      "vocals_path": "artifacts/fast_center/intermediates/text_batched_generated__demucs_vocals.wav",
+      "residual_path": "artifacts/fast_center/intermediates/text_batched_generated__combined_no_vocals.wav"
+    }
+  ],
+  "final_path": "artifacts/fast_center/text_batched_generated__speech_only_fast.wav",
+  "final_sr": 24000,
+  "input_lufs": -26.007179512972144,
+  "pre_loudnorm_target": -21.0,
+  "pre_true_peak_db": -1.0,
+  "separation_model": "center_mask",
+  "separation_two_stems": "vocals",
+  "separation_vocals": "artifacts/fast_center/intermediates/text_batched_generated__demucs_vocals.wav",
+  "separation_residual": "artifacts/fast_center/intermediates/text_batched_generated__combined_no_vocals.wav",
+  "center_mask_fft": 2048,
+  "center_mask_hop": 256,
+  "center_mask_power": 2.4,
+  "center_mask_side_supp_db": 6.0,
+  "enhancer": "passthrough",
+  "enhancer_dry_wet": 0.0,
+  "final_loudness": -18.0,
+  "final_true_peak": -1.0,
+  "ab_snippets": []
+}

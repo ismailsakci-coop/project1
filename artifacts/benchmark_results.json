@@ -1,0 +1,92 @@
+{
+  "timestamp": "2025-12-07T07:25:06.028284",
+  "device": "cuda",
+  "gpu_info": {
+    "free_mb": 22369.12,
+    "used_mb": 194.0,
+    "total_mb": 22563.12
+  },
+  "benchmarks": [
+    {
+      "duration_sec": 30,
+      "device": "cuda",
+      "stages": {
+        "preprocess": {
+          "time_sec": 0.02,
+          "realtime_ratio": 1511.37
+        },
+        "separation": {
+          "time_sec": 48,
+          "realtime_ratio": 0.62,
+          "estimated": true
+        },
+        "enhancement": {
+          "time_sec": 1.06,
+          "realtime_ratio": 28.3
+        },
+        "postprocess": {
+          "time_sec": 0.035,
+          "realtime_ratio": 866.64
+        }
+      },
+      "total_measured_sec": 1.114,
+      "total_with_separation": 49.1,
+      "realtime_ratio_measured": 26.92,
+      "realtime_ratio_with_sep": 0.61
+    },
+    {
+      "duration_sec": 60,
+      "device": "cuda",
+      "stages": {
+        "preprocess": {
+          "time_sec": 0.031,
+          "realtime_ratio": 1916.04
+        },
+        "separation": {
+          "time_sec": 48,
+          "realtime_ratio": 1.25,
+          "estimated": true
+        },
+        "enhancement": {
+          "time_sec": 0.546,
+          "realtime_ratio": 109.86
+        },
+        "postprocess": {
+          "time_sec": 0.069,
+          "realtime_ratio": 873.24
+        }
+      },
+      "total_measured_sec": 0.646,
+      "total_with_separation": 48.6,
+      "realtime_ratio_measured": 92.86,
+      "realtime_ratio_with_sep": 1.23
+    },
+    {
+      "duration_sec": 120,
+      "device": "cuda",
+      "stages": {
+        "preprocess": {
+          "time_sec": 0.065,
+          "realtime_ratio": 1856.86
+        },
+        "separation": {
+          "time_sec": 48,
+          "realtime_ratio": 2.5,
+          "estimated": true
+        },
+        "enhancement": {
+          "time_sec": 1.168,
+          "realtime_ratio": 102.7
+        },
+        "postprocess": {
+          "time_sec": 0.172,
+          "realtime_ratio": 698.0
+        }
+      },
+      "total_measured_sec": 1.405,
+      "total_with_separation": 49.4,
+      "realtime_ratio_measured": 85.41,
+      "realtime_ratio_with_sep": 2.43
+    }
+  ]
+}

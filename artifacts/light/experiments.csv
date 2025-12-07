@@ -1,0 +1,4 @@
+base_name,model,two_stems,shifts,overlap,enhancer,checkpoint,dry_wet,final_lufs
+text_batched_generated,htdemucs,vocals,2,0.5,passthrough,dns64,0.0,-18.0
+text_batched_generated,htdemucs,vocals,2,0.5,passthrough,dns64,0.0,-18.0
+text_batched_generated,htdemucs,vocals,2,0.5,passthrough,dns64,0.0,-18.0

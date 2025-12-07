@@ -1,0 +1,45 @@
+════════════════════════════════════════════════════════════════════════
+                    WINDOWS KOMUT SATIRI (cmd.exe)
+════════════════════════════════════════════════════════════════════════
+
+Kopyala-Yapıştır (Tam Komutu):
+────────────────────────────────
+
+pscp -i "C:\path\to\your-ec2-key.pem" ^
+     ec2-user@18.246.226.230:/home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz ^
+     C:\Users\YourName\Downloads\
+
+════════════════════════════════════════════════════════════════════════
+
+⚠️ DEĞIŞTIR:
+
+1. "C:\path\to\your-ec2-key.pem" 
+   ↓ Senin EC2 anahtarının tam yoluna değiştir
+   Örn: C:\Users\Ahmet\Downloads\my-ec2-key.pem
+
+2. "C:\Users\YourName\Downloads\"
+   ↓ İndirmek istediğin klasöre değiştir
+   Örn: C:\Users\Ahmet\Downloads\
+
+════════════════════════════════════════════════════════════════════════
+
+ÖRNEK (Tam Komut):
+
+pscp -i "C:\Users\Ahmet\Downloads\my-ec2-key.pem" ^
+     ec2-user@18.246.226.230:/home/ec2-user/.codex/stemsilver/stemsilver_essential.tar.gz ^
+     C:\Users\Ahmet\Downloads\
+
+════════════════════════════════════════════════════════════════════════
+
+ADIM ADIM:
+
+1. Kendi bilgisayarında Windows Komut İstemini (cmd.exe) aç
+2. Komutu tam olarak kopyala (EC2 key dosyan ve path'ini değiştirerek)
+3. Yapıştır ve ENTER'a bas
+4. Şifre sorarsa "yes" yaz ve ENTER'a bas
+5. 2.5 MB indirmeyi izle
+
+İndirme bitince:
+  stemsilver_essential.tar.gz C:\Users\YourName\Downloads\ klasörü içinde olacak
+
+════════════════════════════════════════════════════════════════════════

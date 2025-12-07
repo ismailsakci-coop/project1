@@ -21,3 +21,5 @@ batched__text_batched_generated,htdemucs,vocals,2,0.5,denoiser,dns64,0.35,-16.0
 no_seed__text_batched_generated,htdemucs,vocals,2,0.5,denoiser,dns64,0.35,-16.0
 seed_42_run1__text_batched_generated,htdemucs,vocals,2,0.5,denoiser,dns64,0.35,-16.0
 seed_42_run2__text_batched_generated,htdemucs,vocals,2,0.5,denoiser,dns64,0.35,-16.0
+text_batched_generated,htdemucs,vocals,2,0.5,denoiser,dns64,0.35,-16.0
+text_batched_generated,htdemucs,vocals,2,0.5,denoiser,dns64,0.35,-16.0

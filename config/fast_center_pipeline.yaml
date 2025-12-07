@@ -1,0 +1,53 @@
+experiment:
+  name: fast_center_mask
+  description: |
+    Ultra-fast path that keeps everything in pure numpy/FFT land. A mid-side
+    mask isolates the centered voice energy, then the usual loudness and EQ
+    stages finish the render. Designed to keep 60 s clips under 10 s of wall
+    clock time on CPU.
+paths:
+  input_wav: data/text_batched_generated.wav
+  workspace: .
+  artifacts_dir: artifacts/fast_center
+  intermediates_dir: artifacts/fast_center/intermediates
+  separated_dir: artifacts/fast_center/separated
+  ab_dir: artifacts/fast_center/ab
+  eval_dir: artifacts/fast_center/eval
+  final_wav: artifacts/fast_center/text_batched_generated__speech_only_fast.wav
+preprocess:
+  loudnorm_target_lufs: -21.0
+  loudnorm_true_peak_db: -1.0
+separation:
+  engine: center_mask
+  center_mask:
+    fft_size: 2048
+    hop_length: 256
+    power: 2.4
+    min_mask: 0.04
+    max_mask: 0.995
+    freq_smoothing_bins: 5
+    time_smoothing_frames: 7
+    taper_frames: 6
+    side_suppression_db: 6.0
+enhancement:
+  method: passthrough
+  dry_wet: 0.0
+  residual_blend: 0.0
+  beta_wiener:
+    enabled: true
+    beta: 1.2
+    floor: 0.05
+    fft_size: 2048
+    hop_length: 256
+postprocess:
+  final_lufs: -18.0
+  final_true_peak_db: -1.0
+  preserve_original_sr: true
+  highpass_hz: 70
+  high_shelf_hz: 11500
+  high_shelf_db: 0.5
+  high_shelf_q: 0.707
+ab_tests:
+  enabled: false
+evaluation:
+  enabled: false
